@@ -1,0 +1,15 @@
+{
+  "name": "@academe/pocket-tts",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Kyutai Pocket TTS wrapper — high-prosody CPU TTS with warm-server mode",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": ["tts", "text-to-speech", "pocket-tts", "kyutai"],
+  "license": "MIT"
+}
