@@ -66,7 +66,7 @@ await synthesize({
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `POCKET_TTS_UV` | `uv` | Path to uv executable |
+| `POCKET_TTS_UV` | `uvx` | Path to uvx executable (override if uvx is not on PATH) |
 
 ## Architecture
 

@@ -33,11 +33,18 @@ export function parseWavDuration(buffer) {
   }
 
   const bytesPerSecond = sampleRate * channels * (bitsPerSample / 8);
+  const dataStart = offset + 8;
+  // Streaming WAV responses use 0xFFFFFFFF or other large sentinels for data
+  // chunk size. If the declared size overflows the actual buffer, use the
+  // real byte count (buffer.length - dataStart) instead.
+  const actualDataBytes = (dataStart + dataBytes > buffer.length)
+    ? buffer.length - dataStart
+    : dataBytes;
   return {
-    durationSeconds: dataBytes / bytesPerSecond,
+    durationSeconds: actualDataBytes / bytesPerSecond,
     sampleRate,
     bitsPerSample,
     channels,
-    dataBytes,
+    dataBytes: actualDataBytes,
   };
 }

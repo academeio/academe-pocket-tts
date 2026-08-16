@@ -1,14 +1,32 @@
-// Pocket TTS server lifecycle manager. Spawns `pocket-tts serve` once per
-// process so the 100M model stays warm across all scene synthesis calls.
+// Pocket TTS server lifecycle manager. Spawns one `pocket-tts serve` process
+// per voice so dual-narrator builds keep both models warm across all scenes.
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
+import { DEFAULT_VOICE } from './voices.mjs';
 
 export const DEFAULT_PORT = 8020;
 const POLL_INTERVAL_MS = 500;
-const STARTUP_TIMEOUT_MS = 90_000; // model download on first run can be slow
+const STARTUP_TIMEOUT_MS = 180_000; // model download on first run can take 60–90s
 
-let _proc = null;
-let _port = DEFAULT_PORT;
-let _startPromise = null;
+// voice → { proc, port, startPromise }
+const _instances = new Map();
+// Skip ahead by 10 each voice to avoid uvicorn multi-worker port collisions.
+let _nextPort = DEFAULT_PORT;
+let _cleanupRegistered = false;
+
+function findFreePort(startAt = DEFAULT_PORT) {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.unref();
+    server.on('error', () => {
+      resolve(findFreePort(startAt + 1));
+    });
+    server.listen(startAt, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
 
 async function pollHealth(port, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
@@ -24,96 +42,118 @@ async function pollHealth(port, timeoutMs) {
   return false;
 }
 
-export async function startServer({ port = DEFAULT_PORT, log } = {}) {
-  // If already running on this port, do nothing.
-  if (_proc) {
+export async function startServer({ voice = DEFAULT_VOICE, port, log } = {}) {
+  const inst = _instances.get(voice);
+
+  // Reuse if already healthy.
+  if (inst) {
     try {
-      const res = await fetch(`http://localhost:${port}/health`);
+      const res = await fetch(`http://localhost:${inst.port}/health`);
       if (res.ok) {
-        log?.info?.({ port }, 'pocket-tts server: already healthy, reusing');
-        return;
+        log?.info?.({ voice, port: inst.port }, 'pocket-tts server: already healthy, reusing');
+        return inst.port;
       }
     } catch {}
-    // process exists but server is unhealthy — fall through to restart
-    _proc.kill('SIGTERM');
-    _proc = null;
-    _startPromise = null;
+    // unhealthy — kill and restart
+    inst.proc?.kill('SIGTERM');
+    _instances.delete(voice);
   }
 
-  _port = port;
-  const uv = process.env.POCKET_TTS_UV ?? 'uv';
+  // Find a free port starting at _nextPort, then jump ahead by 10 to leave
+  // room for uvicorn's internal worker process ports.
+  const assignedPort = port ?? await findFreePort(_nextPort);
+  if (!port) _nextPort = assignedPort + 10;
+  const uvx = process.env.POCKET_TTS_UV ?? 'uvx';
 
-  log?.info?.({ port, uv }, 'pocket-tts server: starting');
+  log?.info?.({ voice, port: assignedPort, uvx }, 'pocket-tts server: starting');
 
-  _proc = spawn(uv, ['run', 'pocket-tts', 'serve', '--host', 'localhost', '--port', String(port)], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    detached: false,
-  });
+  const proc = spawn(
+    uvx,
+    ['pocket-tts', 'serve', '--host', 'localhost', '--port', String(assignedPort), '--voice', voice],
+    { stdio: ['ignore', 'pipe', 'pipe'], detached: false },
+  );
 
-  _proc.stderr?.on('data', (d) => {
+  const entry = { proc, port: assignedPort };
+  _instances.set(voice, entry);
+
+  proc.stderr?.on('data', (d) => {
     const line = d.toString().trim();
-    if (line) log?.debug?.({ line }, 'pocket-tts server stderr');
+    if (line) log?.info?.({ voice, line }, 'pocket-tts server stderr');
   });
 
-  _proc.on('error', (err) => {
-    log?.error?.({ err }, 'pocket-tts server: process error');
-    _proc = null;
-    _startPromise = null;
+  proc.on('error', (err) => {
+    log?.error?.({ voice, err }, 'pocket-tts server: process error');
+    _instances.delete(voice);
   });
 
-  _proc.on('exit', (code, signal) => {
+  proc.on('exit', (code, signal) => {
     if (code !== 0 && signal !== 'SIGTERM') {
-      log?.warn?.({ code, signal }, 'pocket-tts server: exited unexpectedly');
+      log?.warn?.({ voice, code, signal }, 'pocket-tts server: exited unexpectedly');
     }
-    _proc = null;
-    _startPromise = null;
+    _instances.delete(voice);
   });
 
-  const ready = await pollHealth(port, STARTUP_TIMEOUT_MS);
+  const ready = await pollHealth(assignedPort, STARTUP_TIMEOUT_MS);
   if (!ready) {
-    _proc?.kill('SIGTERM');
-    _proc = null;
-    throw new Error(`pocket-tts server: failed to become healthy on port ${port} within ${STARTUP_TIMEOUT_MS}ms`);
+    proc.kill('SIGTERM');
+    _instances.delete(voice);
+    throw new Error(
+      `pocket-tts server: voice "${voice}" failed to become healthy on port ${assignedPort} within ${STARTUP_TIMEOUT_MS}ms`,
+    );
   }
 
-  log?.info?.({ port }, 'pocket-tts server: ready');
+  log?.info?.({ voice, port: assignedPort }, 'pocket-tts server: ready');
+  registerCleanup();
+  return assignedPort;
+}
 
-  // Register cleanup on process exit once.
-  if (!_cleanupRegistered) {
-    _cleanupRegistered = true;
-    process.on('exit', stopServer);
-    process.on('SIGINT', () => { stopServer(); process.exit(130); });
-    process.on('SIGTERM', () => { stopServer(); process.exit(143); });
+function registerCleanup() {
+  if (_cleanupRegistered) return;
+  _cleanupRegistered = true;
+  const cleanup = () => stopAll();
+  process.on('exit', cleanup);
+  process.on('SIGINT', () => { cleanup(); process.exit(130); });
+  process.on('SIGTERM', () => { cleanup(); process.exit(143); });
+}
+
+export function stopServer(voice = DEFAULT_VOICE) {
+  const inst = _instances.get(voice);
+  if (inst) {
+    inst.proc.kill('SIGTERM');
+    _instances.delete(voice);
   }
 }
 
-let _cleanupRegistered = false;
-
-export function stopServer() {
-  if (_proc) {
-    _proc.kill('SIGTERM');
-    _proc = null;
-    _startPromise = null;
+export function stopAll() {
+  for (const [, inst] of _instances) {
+    inst.proc.kill('SIGTERM');
   }
+  _instances.clear();
 }
 
-export function isRunning() {
-  return _proc != null;
+export function isRunning(voice = DEFAULT_VOICE) {
+  return _instances.has(voice);
 }
 
-export function getServerUrl(portOverride) {
-  return `http://localhost:${portOverride ?? _port}`;
+export function getServerUrl(voice = DEFAULT_VOICE, portOverride) {
+  const port = portOverride ?? _instances.get(voice)?.port ?? DEFAULT_PORT;
+  return `http://localhost:${port}`;
 }
 
-// Lazy-start: ensures server is up before first synthesis call.
-// Subsequent calls are a no-op while the server is healthy.
-let _ensurePromise = null;
-export function ensureServer(opts) {
-  if (!_ensurePromise) {
-    _ensurePromise = startServer(opts).catch((err) => {
-      _ensurePromise = null;
-      throw err;
-    });
-  }
-  return _ensurePromise;
+// Per-voice promise dedup — multiple concurrent calls for same voice coalesce.
+const _ensurePromises = new Map();
+
+export function ensureServer({ voice = DEFAULT_VOICE, port, log } = {}) {
+  if (_ensurePromises.has(voice)) return _ensurePromises.get(voice);
+
+  const p = startServer({ voice, port, log }).then((assignedPort) => {
+    // keep promise cached (server stays up); only clear on failure
+    return assignedPort;
+  }).catch((err) => {
+    _ensurePromises.delete(voice);
+    throw err;
+  });
+
+  _ensurePromises.set(voice, p);
+  return p;
 }
